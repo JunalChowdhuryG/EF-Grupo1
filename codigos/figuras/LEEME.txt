@@ -1,0 +1,1 @@
+Coloca aqui las capturas y graficos (PNG/JPG/PDF) con los nombres indicados en el PDF. Al compilar, cada figura reemplaza sola su recuadro amarillo de PENDIENTE.

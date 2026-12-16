@@ -1,0 +1,102 @@
+/* =====================================================================================
+ * CONSULTA 03 - CONSULTAS SPARK SQL (S1 a S3) CON SALIDA EN JSON
+ * TIPO DE PREGUNTA : Agregacion, ranking y distribucion sobre la base de datos logica
+ * CONSULTA QUE RESPONDE: S1 diagnosticos con mas casos | S2 casos por provincia y mes | S3 casos por grupo de edad y genero
+ * COLUMNAS USADAS  : fact_morbilidad, dim_diagnostico, dim_establecimiento, dim_grupo_edad
+ * EJECUCION        : spark-shell --master yarn --deploy-mode client --executor-memory 512m -i pc5/03_consultas_sql.scala
+ *                    (nodo unico: ENTORNO=nodo_unico OUT_BASE=file:///home/master/resultados spark-shell --master "local[*]" -i 03_consultas_sql.scala)
+ * ===================================================================================== */
+// ===================== BLOQUE COMUN (configuracion, datos desde la base de datos, metricas, graficos) =====================
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.functions._
+import org.apache.spark.ml.feature._
+import org.apache.spark.ml.classification._
+import org.apache.spark.ml.evaluation._
+import spark.implicits._
+java.util.Locale.setDefault(java.util.Locale.US)
+spark.sparkContext.setLogLevel("ERROR")
+def cfg(k: String, d: String): String = sys.props.get(k).orElse(sys.env.get(k)).getOrElse(d)
+val ENTORNO  = cfg("ENTORNO", "cluster")                                   // cluster | nodo_unico
+val OUT_BASE = cfg("OUT_BASE", "hdfs://master:9000/pnda/salud/resultados")  // en el nodo unico: file:///home/master/resultados
+val DB = "salud_san_martin"; val SEMILLA = 42L
+new java.io.File("salidas/graficos").mkdirs()
+val T_INICIO = System.nanoTime
+def seg(t0: Long): Double = (System.nanoTime - t0) / 1e9
+def titulo(s: String): Unit = println("\n" + ("=" * 90) + "\n" + s + "\n" + ("=" * 90))
+
+// Datos: SIEMPRE desde la base de datos logica creada por el ELT (tabla ml_morbilidad)
+val NUM = Array("edad_media", "es_mujer", "latitud", "longitud", "dist_km_capital", "nivel_eess", "es_sis", "mes")
+def cargar(): DataFrame = {
+  val d = spark.table(DB + ".ml_morbilidad")
+    .select((NUM.map(c => col(c).cast("double")) :+ col("capitulo_cod") :+ col("es_respiratorio").cast("double")): _*).na.drop()
+  val top = d.groupBy("capitulo_cod").count().orderBy(desc("count")).limit(5).collect().map(_.getString(0))
+  d.withColumn("capitulo_grp", when(col("capitulo_cod").isin(top: _*), col("capitulo_cod")).otherwise("OTROS"))
+}
+def evalClas(pred: DataFrame): Seq[Double] = {
+  def m(n: String) = new MulticlassClassificationEvaluator().setLabelCol("label").setPredictionCol("prediction").setMetricName(n).evaluate(pred)
+  Seq(m("accuracy"), m("weightedPrecision"), m("weightedRecall"), m("f1"))
+}
+def evalReg(pred: DataFrame, real: String, estimado: String): Seq[Double] = {
+  def m(n: String) = new RegressionEvaluator().setLabelCol(real).setPredictionCol(estimado).setMetricName(n).evaluate(pred)
+  Seq(m("rmse"), m("mse"), m("mae"), m("r2"))
+}
+// Guarda una linea: modelo|tipo|entorno|4 metricas|segundos de entrenamiento|segundos totales
+def guardarMetricas(modelo: String, tipo: String, v: Seq[Double], segFit: Double): Unit = {
+  val fila = (Seq(modelo, tipo, ENTORNO) ++ v.map(x => "%.6f".format(x)) ++ Seq("%.1f".format(segFit), "%.1f".format(seg(T_INICIO)))).mkString("|")
+  Seq(fila).toDF("linea").coalesce(1).write.mode("overwrite").text(OUT_BASE + "/metricas/" + tipo + "_" + modelo + "_" + ENTORNO)
+  println("METRICAS_GUARDADAS: " + fila)
+}
+// Grafico de lineas en SVG (se abre en el navegador / se inserta en Word)
+def graficoSVG(tit: String, xLab: String, yLab: String, series: Seq[(String, Seq[(Double, Double)])], archivo: String): Unit = {
+  def n1(d: Double) = "%.1f".format(d)
+  def fmt(v: Double) = if (v.abs >= 100) "%.0f".format(v) else if (v.abs >= 1) "%.2f".format(v) else "%.4f".format(v)
+  val W = 860; val H = 520; val ml = 90; val mr = 30; val mt = 50; val mb = 85
+  val todos = series.flatMap(_._2); val xs = todos.map(_._1).distinct.sorted
+  val xmin = xs.head; val xr = if (xs.last == xmin) 1.0 else xs.last - xmin
+  val y0 = todos.map(_._2).min; val y1 = todos.map(_._2).max; val pad = if (y1 == y0) 1.0 else (y1 - y0) * 0.08
+  val ymin = y0 - pad; val ymax = y1 + pad
+  def px(x: Double) = ml + (x - xmin) / xr * (W - ml - mr)
+  def py(y: Double) = H - mb - (y - ymin) / (ymax - ymin) * (H - mt - mb)
+  val col6 = Seq("#1f77b4", "#d62728", "#2ca02c"); val sb = new StringBuilder
+  sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + W + "\" height=\"" + H + "\" font-family=\"Arial, sans-serif\">\n")
+  sb.append("<rect width=\"" + W + "\" height=\"" + H + "\" fill=\"white\"/>\n<text x=\"" + (W / 2) + "\" y=\"28\" text-anchor=\"middle\" font-size=\"18\" font-weight=\"bold\">" + tit + "</text>\n")
+  for (i <- 0 to 5) { val v = ymin + (ymax - ymin) * i / 5; val y = py(v)
+    sb.append("<line x1=\"" + ml + "\" y1=\"" + n1(y) + "\" x2=\"" + (W - mr) + "\" y2=\"" + n1(y) + "\" stroke=\"#ddd\"/><text x=\"" + (ml - 8) + "\" y=\"" + n1(y + 4) + "\" text-anchor=\"end\" font-size=\"12\">" + fmt(v) + "</text>\n") }
+  val xt = if (xs.size <= 20) xs else (0 to 6).map(i => xmin + xr * i / 6)
+  xt.foreach { x => sb.append("<text x=\"" + n1(px(x)) + "\" y=\"" + (H - mb + 20) + "\" text-anchor=\"middle\" font-size=\"12\">" + (if (x == x.floor) x.toLong.toString else fmt(x)) + "</text>\n") }
+  sb.append("<line x1=\"" + ml + "\" y1=\"" + (H - mb) + "\" x2=\"" + (W - mr) + "\" y2=\"" + (H - mb) + "\" stroke=\"#333\"/><line x1=\"" + ml + "\" y1=\"" + mt + "\" x2=\"" + ml + "\" y2=\"" + (H - mb) + "\" stroke=\"#333\"/>\n")
+  sb.append("<text x=\"" + ((ml + W - mr) / 2) + "\" y=\"" + (H - mb + 45) + "\" text-anchor=\"middle\" font-size=\"14\">" + xLab + "</text>\n")
+  sb.append("<text transform=\"translate(22," + ((mt + H - mb) / 2) + ") rotate(-90)\" text-anchor=\"middle\" font-size=\"14\">" + yLab + "</text>\n")
+  series.zipWithIndex.foreach { case ((nom, pts), i) => val c = col6(i % 3)
+    sb.append("<polyline points=\"" + pts.map { case (x, y) => n1(px(x)) + "," + n1(py(y)) }.mkString(" ") + "\" fill=\"none\" stroke=\"" + c + "\" stroke-width=\"2.2\"/>\n")
+    if (pts.size <= 30) pts.foreach { case (x, y) => sb.append("<circle cx=\"" + n1(px(x)) + "\" cy=\"" + n1(py(y)) + "\" r=\"3.5\" fill=\"" + c + "\"/>\n") }
+    val lx = ml + i * 230
+    sb.append("<line x1=\"" + lx + "\" y1=\"" + (H - 18) + "\" x2=\"" + (lx + 28) + "\" y2=\"" + (H - 18) + "\" stroke=\"" + c + "\" stroke-width=\"3\"/><text x=\"" + (lx + 34) + "\" y=\"" + (H - 14) + "\" font-size=\"13\">" + nom + "</text>\n") }
+  sb.append("</svg>\n"); java.nio.file.Files.write(java.nio.file.Paths.get(archivo), sb.toString.getBytes("UTF-8")); println("   Grafico guardado: " + archivo)
+}
+// ===================== FIN BLOQUE COMUN =====================
+
+// Las consultas leen SOLO de la base de datos logica salud_san_martin y guardan su resultado como JSON
+def consulta(id: String, sql: String): Unit = {
+  titulo(id)
+  val t0 = System.nanoTime
+  val df = spark.sql(sql).cache(); df.show(15, false)
+  df.coalesce(1).write.mode("overwrite").json(OUT_BASE + "/sql/" + id.split(" ")(0))
+  println(f"   JSON guardado en ${OUT_BASE}/sql/${id.split(" ")(0)}  (${seg(t0)}%.1f s)")
+}
+spark.sql("USE " + DB)
+consulta("S1 [RANKING] Cuales son los 10 diagnosticos con mas casos registrados?",
+  """SELECT d.diagnostico, d.capitulo_cod, SUM(f.casos) AS casos
+     FROM fact_morbilidad f JOIN dim_diagnostico d ON f.id_diagnostico = d.id_diagnostico
+     GROUP BY d.diagnostico, d.capitulo_cod ORDER BY casos DESC LIMIT 10""")
+consulta("S2 [AGREGACION POR DOS DIMENSIONES] Cuantos casos se registran por provincia y mes?",
+  """SELECT e.provincia, f.mes, SUM(f.casos) AS casos
+     FROM fact_morbilidad f JOIN dim_establecimiento e ON f.id_establecimiento = e.id_establecimiento
+     GROUP BY e.provincia, f.mes ORDER BY e.provincia, f.mes""")
+consulta("S3 [DISTRIBUCION] Como se distribuyen los casos por grupo de edad y genero?",
+  """SELECT f.grupo_edad, ROUND(g.edad_media, 2) AS edad_media, f.genero, SUM(f.casos) AS casos
+     FROM fact_morbilidad f JOIN dim_grupo_edad g ON f.grupo_edad = g.grupo_edad
+     GROUP BY f.grupo_edad, g.edad_media, f.genero ORDER BY g.edad_media, f.genero""")
+println("\nTIEMPO_TOTAL: " + "%.1f".format(seg(T_INICIO)) + " s")
+
+println("\n>>> Fin de la consulta 03.")
